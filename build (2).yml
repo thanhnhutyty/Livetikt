@@ -1,0 +1,228 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Tạo mã nguồn
+        run: |
+          mkdir -p app/src/main/java/app/tiktoklive
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'app.tiktoklive'
+            compileSdk 35
+            defaultConfig { applicationId 'app.tiktoklive'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          dependencies { implementation 'com.squareup.okhttp3:okhttp:4.12.0' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+            <application android:label="Đọc Live" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/tiktoklive/MainActivity.java <<'EOF'
+          package app.tiktoklive;
+
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import android.view.WindowManager;
+          import android.widget.*;
+          import java.util.Locale;
+          import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.atomic.AtomicInteger;
+          import okhttp3.*;
+          import org.json.*;
+
+          public class MainActivity extends Activity {
+            private final OkHttpClient http = new OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build();
+            private final AtomicInteger waiting = new AtomicInteger();
+            private WebSocket socket;
+            private TextToSpeech tts;
+            private TextView log;
+            private CheckBox greet, thank, read;
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setFitsSystemWindows(true);
+              root.setPadding(32, 32, 32, 32);
+              EditText user = field(root, "Tên kênh TikTok (không cần @)", p.getString("user", ""));
+              EditText key = field(root, "EulerStream API key", p.getString("key", ""));
+              key.setInputType(129);
+              greet = box(root, "Chào người mới vào");
+              thank = box(root, "Cảm ơn quà và follow");
+              read = box(root, "Đọc bình luận");
+              Button start = new Button(this), stop = new Button(this);
+              start.setText("Kết nối");
+              stop.setText("Dừng");
+              root.addView(start);
+              root.addView(stop);
+              log = new TextView(this);
+              ScrollView scroll = new ScrollView(this);
+              scroll.addView(log);
+              root.addView(scroll);
+              setContentView(root);
+
+              Button test = new Button(this), install = new Button(this);
+              test.setText("Nghe thử giọng Việt");
+              install.setText("Cài giọng tiếng Việt");
+              root.addView(test, 0);
+              root.addView(install, 1);
+              test.setOnClickListener(v -> {
+                if (vietnamese()) tts.speak("Xin chào, mình đọc được tiếng Việt", TextToSpeech.QUEUE_FLUSH, null, "test");
+                waiting.set(0);
+              });
+              install.setOnClickListener(v -> {
+                try {
+                  startActivity(new Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).setPackage("com.google.android.tts"));
+                } catch (ActivityNotFoundException e) {
+                  show("Hãy cài Speech Services by Google trên CH Play, rồi mở lại app.");
+                }
+              });
+
+              tts = new TextToSpeech(this, status -> {
+                if (status == TextToSpeech.SUCCESS) vietnamese();
+                else show("Không mở được bộ đọc giọng nói.");
+              }, "com.google.android.tts");
+              tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                public void onStart(String id) {}
+                public void onDone(String id) { waiting.decrementAndGet(); }
+                public void onError(String id) { waiting.decrementAndGet(); }
+              });
+
+              start.setOnClickListener(v -> {
+                String u = user.getText().toString().trim().replace("@", "");
+                String k = key.getText().toString().trim();
+                if (u.isEmpty() || k.isEmpty()) { show("Nhập tên kênh và API key."); return; }
+                p.edit().putString("user", u).putString("key", k).apply();
+                disconnect();
+                String url = "wss://ws.eulerstream.com?uniqueId=" + Uri.encode(u) + "&apiKey=" + Uri.encode(k);
+                show("Đang kết nối...");
+                socket = http.newWebSocket(new Request.Builder().url(url).build(), new WebSocketListener() {
+                  public void onOpen(WebSocket w, Response r) { show("Đã kết nối máy chủ."); }
+                  public void onMessage(WebSocket w, String text) { if (w == socket) handle(text); }
+                  public void onClosing(WebSocket w, int code, String reason) {
+                    w.close(1000, null);
+                    show("Đã đóng: " + code + " " + reason);
+                  }
+                  public void onFailure(WebSocket w, Throwable t, Response r) {
+                    if (w == socket) show("Lỗi: " + (r != null ? "HTTP " + r.code() : t.getMessage()));
+                  }
+                });
+              });
+              stop.setOnClickListener(v -> { disconnect(); show("Đã dừng."); });
+            }
+
+            private boolean vietnamese() {
+              boolean ok = tts.setLanguage(new Locale("vi", "VN")) >= TextToSpeech.LANG_AVAILABLE;
+              if (!ok) show("Chưa có giọng tiếng Việt. Bấm Cài giọng tiếng Việt, tải xong thì mở lại app.");
+              return ok;
+            }
+
+            private EditText field(LinearLayout root, String hint, String value) {
+              EditText e = new EditText(this);
+              e.setHint(hint);
+              e.setSingleLine(true);
+              e.setText(value);
+              root.addView(e);
+              return e;
+            }
+
+            private CheckBox box(LinearLayout root, String text) {
+              CheckBox c = new CheckBox(this);
+              c.setText(text);
+              c.setChecked(true);
+              root.addView(c);
+              return c;
+            }
+
+            private void handle(String text) {
+              try {
+                JSONArray list = new JSONObject(text).optJSONArray("messages");
+                if (list == null) return;
+                for (int i = 0; i < list.length(); i++) {
+                  JSONObject m = list.getJSONObject(i), d = m.optJSONObject("data");
+                  if (d == null || d.optJSONObject("user") == null) continue;
+                  String type = m.optString("type");
+                  String name = d.getJSONObject("user").optString("nickname", "bạn");
+                  runOnUiThread(() -> event(type, name, d));
+                }
+              } catch (JSONException e) { show("Dữ liệu lỗi: " + e.getMessage()); }
+            }
+
+            private void event(String type, String name, JSONObject d) {
+              if (type.equals("WebcastChatMessage") && read.isChecked()) {
+                say(name + " nói: " + d.optString("comment", d.optString("content")), 15);
+              } else if (type.equals("WebcastMemberMessage") && greet.isChecked()) {
+                say("Chào mừng " + name + " đã vào live", 2);
+              } else if (type.equals("WebcastSocialMessage") && thank.isChecked() && d.toString().contains("follow")) {
+                say("Cảm ơn " + name + " đã follow", 30);
+              } else if (type.equals("WebcastGiftMessage") && thank.isChecked()) {
+                JSONObject g = d.optJSONObject("giftDetails");
+                if (g == null) g = d.optJSONObject("gift");
+                if (g == null) g = new JSONObject();
+                boolean combo = g.optInt("giftType", g.optInt("type")) == 1;
+                if (combo && d.optInt("repeatEnd") == 0) return;
+                String gift = g.optString("giftName", g.optString("name", "quà"));
+                say("Cảm ơn " + name + " đã tặng " + d.optInt("repeatCount", 1) + " " + gift, 50);
+              }
+            }
+
+            private void say(String s, int limit) {
+              log.setText(s + "\n" + (log.length() > 4000 ? log.getText().subSequence(0, 4000) : log.getText()));
+              if (waiting.get() >= limit) return;
+              if (tts.speak(s, TextToSpeech.QUEUE_ADD, null, "u") == TextToSpeech.SUCCESS) waiting.incrementAndGet();
+            }
+
+            private void show(String s) { runOnUiThread(() -> log.setText(s + "\n" + log.getText())); }
+
+            private void disconnect() {
+              if (socket != null) socket.cancel();
+              socket = null;
+              tts.stop();
+              waiting.set(0);
+            }
+
+            @Override protected void onDestroy() {
+              disconnect();
+              tts.shutdown();
+              super.onDestroy();
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doc-live-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
